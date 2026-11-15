@@ -5,6 +5,8 @@ use zeroize::Zeroizing;
 // use this everywhere a sensitive string value is required.
 pub struct SecretString(Zeroizing<String>);
 
+pub struct Secret<T: zeroize::Zeroize>(Zeroizing<T>);
+
 impl SecretString {
     pub fn new(s: impl Into<String>) -> Self {
         Self(Zeroizing::new(s.into()))

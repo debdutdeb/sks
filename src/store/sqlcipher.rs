@@ -1,15 +1,14 @@
 use std::path::Path;
 
-use super::Store;
 use log::{info, warn};
-use rusqlite::{Connection, Error, Params, Result};
+use rusqlite::{Connection, Error, Result};
 
 pub struct SQLCipher<'a> {
     conn: Connection,
     table_name: &'a str,
 }
 
-use super::super::secrets::SecretString;
+use crate::secrets::SecretString;
 
 impl SQLCipher<'static> {
     pub fn new(path: impl AsRef<Path>, passphrase: SecretString) -> Result<Self, Error> {

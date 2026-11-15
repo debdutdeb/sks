@@ -1,0 +1,10 @@
+#!/bin/sh
+
+source $ROOT/scripts/libs/lib.sh
+
+if is_dbus_running; then
+	kill_dbus
+	info "dbus successfully killed"
+else
+	error dbus is not running, use start-dbus command to start
+fi

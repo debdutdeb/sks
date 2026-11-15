@@ -27,3 +27,15 @@ impl From<StoreError> for rusqlite::Error {
         }
     }
 }
+
+pub struct Item {
+    id: i64,
+    label: String,
+    attributes: std::collections::HashMap<String, String>, // TODO:
+    content_type: String,
+
+    data: Vec<u8>,
+
+    created_at: i64,
+    modified_at: i64,
+}
