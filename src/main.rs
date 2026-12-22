@@ -1,8 +1,13 @@
+// an implementation of https://www.freedesktop.org/wiki/Specifications/secret-storage-spec/secrets-api-0.1.html?__goaway_challenge=meta-refresh&__goaway_id=1b6a730208a7e22582ff0e7824a1254e&__goaway_referer=https%3A%2F%2Fduckduckgo.com%2F
 use std::{env::args, path::Path};
 
+mod config;
 mod logging;
 mod secrets;
 mod store;
+mod cli;
+
+use config::config::Config;
 
 use secrets::SecretString;
 
@@ -12,6 +17,8 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
+// I'll keep this stateless, using Store generic member isn't working; not to mention
+// Connection instantiaates Service object independently.
 struct Service;
 
 fn path(s: &str) -> OwnedObjectPath {
@@ -20,7 +27,7 @@ fn path(s: &str) -> OwnedObjectPath {
 
 #[interface(name = "org.freedesktop.Secret.Service")]
 impl Service {
-    // snake_case becomes PascalCase on the bus: OpenSession
+    // snake_case becomes PascalCase on the bus, e.g. OpenSession
     fn open_session(
         &self,
         algorithm: &str,
@@ -32,8 +39,8 @@ impl Service {
         if algorithm != "plain" {
             return Err(fdo::Error::NotSupported(format!("algorithm {algorithm}")));
         }
-        let out = OwnedValue::try_from(Value::from(""))
-            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let out =
+            OwnedValue::try_from(Value::from("")).map_err(|e| fdo::Error::Failed(e.to_string()))?;
         Ok((out, path("/org/freedesktop/secrets/session/s1")))
     }
 
@@ -56,9 +63,27 @@ impl Service {
     }
 }
 
+// https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol-marshaling-object-path
+// from the example
+// For instance, if the owner of example.com is developing a D-Bus API for a music player, they might use the hierarchy of object paths that start with /com/example/MusicPlayer1 for its objects.
+// I should be good to replace claude suggested "/org/freedesktop/secret" object path.
+const SKS_OBJECT_PATH: &str = "/com/sks/sks";
+
 #[tokio::main]
 async fn main() -> zbus::Result<()> {
-    let _ = logging::init(Path::new("sks.log"));
+    let config: Config;
+    match Config::new() {
+        Ok(c) => config = c,
+        Err(e) => return Err(zbus::Error::Failure(e.to_string())),
+    }
+
+    let _ = logging::init(
+        Path::new(&config.logging_config.log_file),
+        &config.logging_config.level,
+    );
+
+    log::debug!("using config: {config:?}");
+
     let mut args = args();
     if args.len() != 2 {
         log::error!("passphrase to keyring must be passed.\n    sks <passphrase>");
@@ -66,12 +91,14 @@ async fn main() -> zbus::Result<()> {
     }
     let passphrase = SecretString::new(args.nth(1).unwrap());
     log::info!("using passphrase {passphrase}");
-    let cipher = store::sqlcipher::SQLCipher::new("sks.db", passphrase);
+    let cipher = store::sqlcipher::SQLCipher::new(config.store_backend.sqlite.db_path, passphrase);
     match cipher {
         Err(e) => {
             log::error!("failed to open sqlcipher: {e}");
-            return Err(zbus::Error::Failure(String::from("keyring password invalid")));
-        },
+            return Err(zbus::Error::Failure(String::from(
+                "keyring password invalid",
+            )));
+        }
         Ok(c) => {
             let _ = c;
             log::info!("successfully opened db")
@@ -79,7 +106,7 @@ async fn main() -> zbus::Result<()> {
     }
     let _conn = connection::Builder::session()?
         .name("org.freedesktop.secrets")?
-        .serve_at("/org/freedesktop/secrets", Service)?
+        .serve_at(SKS_OBJECT_PATH, Service)?
         .build()
         .await?;
     log::info!("sks listening on org.freedesktop.secrets");

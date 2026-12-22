@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use log::{info, warn};
-use rusqlite::{Connection, Error, Result};
+use rusqlite::{Connection, Error};
+
+use anyhow::Result;
 
 pub struct SQLCipher<'a> {
     conn: Connection,
@@ -11,7 +13,7 @@ pub struct SQLCipher<'a> {
 use crate::secrets::SecretString;
 
 impl SQLCipher<'static> {
-    pub fn new(path: impl AsRef<Path>, passphrase: SecretString) -> Result<Self, Error> {
+    pub fn new(path: impl AsRef<Path>, passphrase: SecretString) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "key", passphrase.as_str())?;
         conn.query_row("select count(*) from sqlite_master", [], |r| {
@@ -27,7 +29,7 @@ impl SQLCipher<'static> {
         return Ok(s);
     }
 
-    fn init(&self) -> Result<(), Error> {
+    fn init(&self) -> Result<()> {
         if !self.table_exists(self.table_name)? {
             let table_name = self.table_name;
             warn!("{table_name} table does not exist, creating");
@@ -41,12 +43,18 @@ impl SQLCipher<'static> {
         Ok(())
     }
 
-    fn table_exists(&self, name: &str) -> Result<bool, Error> {
+    fn table_exists(&self, name: &str) -> Result<bool> {
         let exists = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
             [name],
             |row| row.get::<_, bool>(0),
         )?;
         Ok(exists)
+    }
+
+    pub fn recreate(path: impl AsRef<Path>, passphrase: SecretString) -> Result<Self> {
+        std::fs::remove_file(&path)?;
+
+        SQLCipher::new(path, passphrase)
     }
 }
