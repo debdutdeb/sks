@@ -1,5 +1,6 @@
-/target
-sks.log
-sks.db
-.cargo/
+/bin
+/sks
+*.log
+*.db
 dbus_session.*
+coverage.out
