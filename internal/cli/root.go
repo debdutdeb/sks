@@ -49,6 +49,7 @@ func NewRootCmd() *cobra.Command {
 			app.logger.Debug("configuration loaded",
 				"backend", cfg.Store.Backend,
 				"db_path", cfg.Store.SQLite.Path,
+				"socket_path", cfg.Runtime.SocketPath,
 				"log_file", cfg.Logging.File,
 				"log_level", cfg.Logging.Level,
 			)
@@ -67,14 +68,19 @@ func NewRootCmd() *cobra.Command {
 	pf.StringP("log-level", "l", def.Logging.Level, "log level (debug, info, warn, error)")
 	pf.String("log-file", def.Logging.File, "log file path")
 	pf.String("db-path", def.Store.SQLite.Path, "encrypted vault database path")
+	pf.String("socket-path", def.Runtime.SocketPath, "control Unix socket path")
 	pf.IntVar(&app.passFD, "passphrase-fd", -1, "file descriptor to read the vault passphrase from")
 
 	_ = app.v.BindPFlag("logging.level", pf.Lookup("log-level"))
 	_ = app.v.BindPFlag("logging.file", pf.Lookup("log-file"))
 	_ = app.v.BindPFlag("store.sqlite.path", pf.Lookup("db-path"))
+	_ = app.v.BindPFlag("runtime.socket_path", pf.Lookup("socket-path"))
 
 	root.AddCommand(newServeCmd(app))
 	root.AddCommand(newStoreCmd(app))
+	root.AddCommand(newLockCmd(app))
+	root.AddCommand(newUnlockCmd(app))
+	root.AddCommand(newStatusCmd(app))
 	return root
 }
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Simple Keyring Service (org.freedesktop.secrets)
+PartOf=graphical-session.target
+After=dbus.socket
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.secrets
+ExecStart=@SKS_BIN@ serve --locked
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/debdutdeb/sks/internal/control"
 	"github.com/debdutdeb/sks/internal/store/sqlitevault"
 )
 
@@ -88,28 +89,46 @@ func newStoreRecreateCmd(app *appContext) *cobra.Command {
 }
 
 func newStorePasswdCmd(app *appContext) *cobra.Command {
-	newPassFD := -1
+	var (
+		newPassFD int = -1
+		ifExists  bool
+	)
 	cmd := &cobra.Command{
 		Use:   "passwd",
 		Short: "Change the passphrase encrypting the keyring vault",
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if ifExists {
+				if _, err := os.Stat(app.cfg.Store.SQLite.Path); errors.Is(err, os.ErrNotExist) {
+					app.logger.Debug("vault does not exist; skipping passwd", "path", app.cfg.Store.SQLite.Path)
+					return nil
+				}
+			}
+
 			curPass, err := ReadPassphrase("Current keyring passphrase: ", app.passFD, "SKS_PASSPHRASE", false)
 			if err != nil {
 				return err
 			}
 			defer curPass.Destroy()
 
-			vault, err := sqlitevault.Open(app.cfg.Store.SQLite.Path, curPass, false)
-			if err != nil {
-				return fmt.Errorf("open vault: %w", err)
-			}
-			defer vault.Close()
-
 			newPass, err := ReadPassphrase("New keyring passphrase: ", newPassFD, "SKS_NEW_PASSPHRASE", true)
 			if err != nil {
 				return err
 			}
 			defer newPass.Destroy()
+
+			// Prefer rekeying a live daemon in place to avoid split-brain.
+			if err := control.Rekey(app.cfg.Runtime.SocketPath, curPass, newPass); err == nil {
+				app.logger.Info("vault passphrase updated via running daemon", "path", app.cfg.Store.SQLite.Path)
+				return nil
+			} else if !control.IsNotRunning(err) {
+				return fmt.Errorf("rekey running daemon: %w", err)
+			}
+
+			vault, err := sqlitevault.Open(app.cfg.Store.SQLite.Path, curPass, false)
+			if err != nil {
+				return fmt.Errorf("open vault: %w", err)
+			}
+			defer vault.Close()
 
 			if err := vault.Rekey(context.Background(), newPass); err != nil {
 				return fmt.Errorf("rekey vault: %w", err)
@@ -119,5 +138,6 @@ func newStorePasswdCmd(app *appContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&newPassFD, "new-passphrase-fd", -1, "file descriptor to read the new vault passphrase from")
+	cmd.Flags().BoolVar(&ifExists, "if-exists", false, "exit successfully if no vault exists")
 	return cmd
 }

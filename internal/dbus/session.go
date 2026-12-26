@@ -11,6 +11,7 @@ type sessionObj struct {
 	path      dbus.ObjectPath
 	algorithm string
 	aesKey    *secret.Bytes
+	owner     dbus.Sender
 }
 
 // Close implements org.freedesktop.Secret.Session.Close.

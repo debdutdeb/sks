@@ -3,17 +3,24 @@ package dbus
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"math/big"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
+	"github.com/debdutdeb/sks/internal/config"
+	"github.com/debdutdeb/sks/internal/prompt"
 	"github.com/debdutdeb/sks/internal/secret"
+	"github.com/debdutdeb/sks/internal/store"
 	"github.com/debdutdeb/sks/internal/store/sqlitevault"
+	"github.com/debdutdeb/sks/internal/store/vaultmgr"
 )
 
 func startPrivateDBus(t *testing.T) string {
@@ -38,23 +45,82 @@ func startPrivateDBus(t *testing.T) string {
 	if err != nil && err != io.EOF {
 		t.Fatalf("read dbus address: %v", err)
 	}
-	return strings.TrimSpace(line)
+	return stringsTrimSpace(line)
+}
+
+func stringsTrimSpace(s string) string {
+	return string(bytes.TrimSpace([]byte(s)))
+}
+
+func dialAuthHello(t *testing.T, addr string) *dbus.Conn {
+	t.Helper()
+	conn, err := dbus.Dial(addr)
+	if err != nil {
+		t.Fatalf("dial dbus: %v", err)
+	}
+	if err := conn.Auth(nil); err != nil {
+		_ = conn.Close()
+		t.Fatalf("auth dbus: %v", err)
+	}
+	if err := conn.Hello(); err != nil {
+		_ = conn.Close()
+		t.Fatalf("hello dbus: %v", err)
+	}
+	return conn
+}
+
+func openVaultStore(path string, pass *secret.Bytes, createIfMissing bool) (store.Store, error) {
+	return sqlitevault.Open(path, pass, createIfMissing)
+}
+
+type mockPrompter struct {
+	mu      sync.Mutex
+	calls   atomic.Int32
+	results []string
+	delay   time.Duration
+	errors  []string
+}
+
+func (m *mockPrompter) reset(results []string, delay time.Duration) {
+	m.mu.Lock()
+	m.results = results
+	m.delay = delay
+	m.errors = nil
+	m.calls.Store(0)
+	m.mu.Unlock()
+}
+
+func (m *mockPrompter) Prompt(ctx context.Context, req prompt.Request) (*secret.Bytes, error) {
+	m.mu.Lock()
+	delay := m.delay
+	m.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, prompt.ErrCancelled
+		}
+	}
+	idx := int(m.calls.Add(1)) - 1
+	m.mu.Lock()
+	m.errors = append(m.errors, req.Error)
+	var val string
+	hasVal := idx < len(m.results)
+	if hasVal {
+		val = m.results[idx]
+	}
+	m.mu.Unlock()
+	if !hasVal {
+		return nil, prompt.ErrCancelled
+	}
+	return secret.NewString(val), nil
 }
 
 func TestSecretServiceEndToEnd(t *testing.T) {
 	addr := startPrivateDBus(t)
 
-	srvConn, err := dbus.Dial(addr)
-	if err != nil {
-		t.Fatalf("dial server conn: %v", err)
-	}
+	srvConn := dialAuthHello(t, addr)
 	defer srvConn.Close()
-	if err := srvConn.Auth(nil); err != nil {
-		t.Fatalf("auth server conn: %v", err)
-	}
-	if err := srvConn.Hello(); err != nil {
-		t.Fatalf("hello server conn: %v", err)
-	}
 
 	dbPath := filepath.Join(t.TempDir(), "sks.db")
 	pass := secret.NewString("test-pass")
@@ -63,25 +129,17 @@ func TestSecretServiceEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init vault: %v", err)
 	}
-	defer vault.Close()
+	mgr := vaultmgr.NewUnlocked(dbPath, openVaultStore, vault)
+	defer mgr.Close()
 
-	srv, err := NewServer(srvConn, vault, nil)
+	srv, err := NewServer(srvConn, mgr, nil, config.DefaultConfig().Prompt, nil)
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
 	defer srv.Close()
 
-	cliConn, err := dbus.Dial(addr)
-	if err != nil {
-		t.Fatalf("dial client conn: %v", err)
-	}
+	cliConn := dialAuthHello(t, addr)
 	defer cliConn.Close()
-	if err := cliConn.Auth(nil); err != nil {
-		t.Fatalf("auth client conn: %v", err)
-	}
-	if err := cliConn.Hello(); err != nil {
-		t.Fatalf("hello client conn: %v", err)
-	}
 
 	svc := cliConn.Object(BusName, ServicePath)
 
@@ -92,13 +150,15 @@ func TestSecretServiceEndToEnd(t *testing.T) {
 		t.Fatalf("expected NotSupported for bogus algorithm")
 	}
 
-	// ReadAlias("default") must point to /org/freedesktop/secrets/collection/default.
-	var defPath dbus.ObjectPath
-	if err := svc.Call(IfaceService+".ReadAlias", 0, "default").Store(&defPath); err != nil {
-		t.Fatalf("ReadAlias failed: %v", err)
-	}
-	if defPath != collectionPath("default") {
-		t.Fatalf("expected default collection path, got %s", defPath)
+	// ReadAlias("default") and ReadAlias("login") must point to /org/freedesktop/secrets/collection/default.
+	for _, alias := range []string{"default", "login"} {
+		var p dbus.ObjectPath
+		if err := svc.Call(IfaceService+".ReadAlias", 0, alias).Store(&p); err != nil {
+			t.Fatalf("ReadAlias(%s) failed: %v", alias, err)
+		}
+		if p != collectionPath("default") {
+			t.Fatalf("expected %s -> default collection path, got %s", alias, p)
+		}
 	}
 
 	// Test DH session end-to-end.
@@ -253,4 +313,176 @@ func TestSecretServiceEndToEnd(t *testing.T) {
 	if err := cliConn.Object(BusName, dhSessPath).Call(IfaceSession+".Close", 0).Store(); err != nil {
 		t.Fatalf("Session.Close failed: %v", err)
 	}
+}
+
+func TestLockedModePromptRetryDedupAndLock(t *testing.T) {
+	addr := startPrivateDBus(t)
+
+	dbPath := filepath.Join(t.TempDir(), "sks.db")
+	pass := secret.NewString("correct-pass")
+	defer pass.Destroy()
+
+	v, err := sqlitevault.Init(dbPath, pass)
+	if err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	sec := secret.NewString("stored-secret")
+	defer sec.Destroy()
+	if _, err := v.CreateItem(context.Background(), sqlitevault.DefaultCollectionID, store.Item{
+		Label:      "Saved",
+		Attributes: map[string]string{"app": "prompt-test"},
+		Secret:     sec,
+	}, false); err != nil {
+		t.Fatalf("CreateItem failed: %v", err)
+	}
+	_ = v.Close()
+
+	srvConn := dialAuthHello(t, addr)
+	defer srvConn.Close()
+
+	// First attempt returns wrong passphrase, second succeeds.
+	mp := &mockPrompter{results: []string{"wrong-pass", "correct-pass"}, delay: 20 * time.Millisecond}
+	mgr := vaultmgr.New(dbPath, openVaultStore)
+	defer mgr.Close()
+
+	pCfg := config.DefaultConfig().Prompt
+	srv, err := NewServer(srvConn, mgr, mp, pCfg, nil)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	defer srv.Close()
+
+	cliConn := dialAuthHello(t, addr)
+	defer cliConn.Close()
+
+	svc := cliConn.Object(BusName, ServicePath)
+
+	// Default collection reports Locked=true while vault is locked.
+	var lockedVar dbus.Variant
+	if err := cliConn.Object(BusName, aliasPath("default")).Call(IfaceProperties+".Get", 0, IfaceCollection, "Locked").Store(&lockedVar); err != nil {
+		t.Fatalf("Get Locked failed: %v", err)
+	}
+	if !lockedVar.Value().(bool) {
+		t.Fatalf("expected default collection to be locked")
+	}
+
+	// Listen for Prompt.Completed signal.
+	sigCh := make(chan *dbus.Signal, 4)
+	cliConn.Signal(sigCh)
+	if err := cliConn.AddMatchSignal(dbus.WithMatchInterface(IfacePrompt), dbus.WithMatchMember("Completed")); err != nil {
+		t.Fatalf("AddMatchSignal failed: %v", err)
+	}
+
+	// Request Unlock on default collection -> receives prompt path.
+	var unlocked []dbus.ObjectPath
+	var promptPath dbus.ObjectPath
+	if err := svc.Call(IfaceService+".Unlock", 0, []dbus.ObjectPath{aliasPath("default")}).Store(&unlocked, &promptPath); err != nil {
+		t.Fatalf("Unlock failed: %v", err)
+	}
+	if promptPath == NoPrompt {
+		t.Fatalf("expected real prompt object path")
+	}
+
+	// Fire Prompt() and verify non-blocking return + retry + Completed(false, [default]).
+	if err := cliConn.Object(BusName, promptPath).Call(IfacePrompt+".Prompt", 0, "").Store(); err != nil {
+		t.Fatalf("Prompt.Prompt failed: %v", err)
+	}
+	select {
+	case sig := <-sigCh:
+		if dismissed := sig.Body[0].(bool); dismissed {
+			t.Fatalf("expected Completed(dismissed=false), got true")
+		}
+		if mgr.IsLocked() {
+			t.Fatalf("expected manager unlocked after Completed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Prompt.Completed")
+	}
+	if mp.calls.Load() != 2 {
+		t.Fatalf("expected 2 prompt attempts (wrong then right), got %d", mp.calls.Load())
+	}
+	mp.mu.Lock()
+	if mp.errors[0] != "" || mp.errors[1] == "" {
+		mp.mu.Unlock()
+		t.Fatalf("expected retry error message on 2nd attempt, got %v", mp.errors)
+	}
+	mp.mu.Unlock()
+
+	// Lock default collection performs a REAL vault lock.
+	var lockedObjs []dbus.ObjectPath
+	if err := svc.Call(IfaceService+".Lock", 0, []dbus.ObjectPath{collectionPath("default")}).Store(&lockedObjs, &promptPath); err != nil {
+		t.Fatalf("Lock failed: %v", err)
+	}
+	if !mgr.IsLocked() {
+		t.Fatalf("expected real vault lock")
+	}
+
+	// SearchItems while locked deduplicates concurrent unlock prompts.
+	mp.reset([]string{"correct-pass"}, 60*time.Millisecond)
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := dialAuthHello(t, addr)
+			defer c.Close()
+			var u, l []dbus.ObjectPath
+			if err := c.Object(BusName, ServicePath).Call(IfaceService+".SearchItems", 0, map[string]string{"app": "prompt-test"}).Store(&u, &l); err != nil {
+				t.Errorf("concurrent SearchItems failed: %v", err)
+				return
+			}
+			if len(u) != 1 {
+				t.Errorf("expected 1 unlocked item, got %v", u)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := mp.calls.Load(); got != 1 {
+		t.Fatalf("expected concurrent unlock deduplication (1 prompt), got %d", got)
+	}
+}
+
+func TestSessionCleanupOnClientDisconnect(t *testing.T) {
+	addr := startPrivateDBus(t)
+
+	srvConn := dialAuthHello(t, addr)
+	defer srvConn.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "sks.db")
+	pass := secret.NewString("pass")
+	defer pass.Destroy()
+	v, err := sqlitevault.Init(dbPath, pass)
+	if err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+	mgr := vaultmgr.NewUnlocked(dbPath, openVaultStore, v)
+	defer mgr.Close()
+
+	srv, err := NewServer(srvConn, mgr, nil, config.DefaultConfig().Prompt, nil)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	defer srv.Close()
+
+	ephemeral := dialAuthHello(t, addr)
+	var out dbus.Variant
+	var sessPath dbus.ObjectPath
+	if err := ephemeral.Object(BusName, ServicePath).Call(IfaceService+".OpenSession", 0, AlgorithmPlain, dbus.MakeVariant("")).Store(&out, &sessPath); err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	if _, ok := srv.getSession(sessPath); !ok {
+		t.Fatalf("expected session %s to exist", sessPath)
+	}
+
+	// Close client connection WITHOUT calling Session.Close().
+	_ = ephemeral.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := srv.getSession(sessPath); !ok {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected orphaned session %s to be cleaned up on client disconnect", sessPath)
 }

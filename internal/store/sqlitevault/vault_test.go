@@ -59,6 +59,18 @@ func TestVaultInitOpenWrongKeyAndPermissions(t *testing.T) {
 	if err != nil || aliasTarget != DefaultCollectionID {
 		t.Fatalf("expected default alias -> default, got %q err=%v", aliasTarget, err)
 	}
+	loginTarget, err := v.GetAlias(ctx, LoginAliasName)
+	if err != nil || loginTarget != DefaultCollectionID {
+		t.Fatalf("expected login alias -> default, got %q err=%v", loginTarget, err)
+	}
+	if !v.VerifyPassphrase(pass) {
+		t.Fatalf("expected VerifyPassphrase(pass) to succeed")
+	}
+	wrong := secret.NewString("wrong")
+	defer wrong.Destroy()
+	if v.VerifyPassphrase(wrong) {
+		t.Fatalf("expected VerifyPassphrase(wrong) to fail")
+	}
 	if err := v.Close(); err != nil {
 		t.Fatalf("close vault: %v", err)
 	}

@@ -2,6 +2,7 @@ package sqlitevault
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ const (
 	DefaultCollectionID    = "default"
 	DefaultCollectionLabel = "Default"
 	DefaultAliasName       = "default"
+	LoginAliasName         = "login"
 	DefaultContentType     = "text/plain"
 )
 
@@ -301,6 +303,12 @@ func (v *Vault) ensureDefaultCollectionLocked(ctx context.Context) (bool, error)
 		DefaultAliasName, DefaultCollectionID,
 	); err != nil {
 		return false, fmt.Errorf("insert default alias: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO aliases (name, collection_id) VALUES (?, ?)`,
+		LoginAliasName, DefaultCollectionID,
+	); err != nil {
+		return false, fmt.Errorf("insert login alias: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
@@ -1233,6 +1241,21 @@ func (v *Vault) SetItemLocked(ctx context.Context, collectionID string, itemID i
 		return err
 	}
 	return v.persistLocked(ctx)
+}
+
+// VerifyPassphrase checks whether passphrase matches the currently unlocked vault key.
+func (v *Vault) VerifyPassphrase(passphrase *secret.Bytes) bool {
+	if passphrase == nil || passphrase.Len() == 0 {
+		return false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed || v.key == nil {
+		return false
+	}
+	cand := deriveKey(passphrase.Bytes(), v.params, v.salt)
+	defer clear(cand)
+	return subtle.ConstantTimeCompare(cand, v.key.Bytes()) == 1
 }
 
 // Rekey re-encrypts the vault using a fresh salt and key derived from newPassphrase.

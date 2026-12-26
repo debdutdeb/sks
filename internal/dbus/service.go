@@ -12,15 +12,28 @@ import (
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/prop"
 
+	"github.com/debdutdeb/sks/internal/config"
+	"github.com/debdutdeb/sks/internal/prompt"
 	"github.com/debdutdeb/sks/internal/store"
+	"github.com/debdutdeb/sks/internal/store/sqlitevault"
+	"github.com/debdutdeb/sks/internal/store/vaultmgr"
 )
 
-// Server exposes store.Store over D-Bus implementing the FreeDesktop Secret Service API.
-type Server struct {
-	conn   *dbus.Conn
-	store  store.Store
-	logger *slog.Logger
+type unlockFlight struct {
+	done     chan struct{}
+	unlocked bool
+	err      error
+}
 
+// Server exposes a lockable VaultManager over D-Bus implementing the FreeDesktop Secret Service API.
+type Server struct {
+	conn      *dbus.Conn
+	mgr       *vaultmgr.Manager
+	prompter  prompt.Prompter
+	promptCfg config.PromptConfig
+	logger    *slog.Logger
+
+	syncMu       sync.Mutex
 	mu           sync.Mutex
 	exportMu     sync.Mutex
 	serviceProps *prop.Properties
@@ -31,22 +44,34 @@ type Server struct {
 	prompts      map[dbus.ObjectPath]*promptObj
 	nextSessID   uint64
 	nextPromptID uint64
+	flight       *unlockFlight
+
+	sigCh   chan *dbus.Signal
+	stopCh  chan struct{}
+	watchWG sync.WaitGroup
 }
 
 // NewServer claims org.freedesktop.secrets on conn and exports the Secret Service hierarchy.
-func NewServer(conn *dbus.Conn, st store.Store, logger *slog.Logger) (*Server, error) {
+func NewServer(conn *dbus.Conn, mgr *vaultmgr.Manager, prompter prompt.Prompter, promptCfg config.PromptConfig, logger *slog.Logger) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if promptCfg.MaxAttempts <= 0 {
+		promptCfg.MaxAttempts = 3
+	}
 	s := &Server{
 		conn:        conn,
-		store:       st,
+		mgr:         mgr,
+		prompter:    prompter,
+		promptCfg:   promptCfg,
 		logger:      logger,
 		collections: make(map[string]*collectionObj),
 		items:       make(map[dbus.ObjectPath]*itemObj),
 		aliases:     make(map[string]string),
 		sessions:    make(map[dbus.ObjectPath]*sessionObj),
 		prompts:     make(map[dbus.ObjectPath]*promptObj),
+		sigCh:       make(chan *dbus.Signal, 32),
+		stopCh:      make(chan struct{}),
 	}
 
 	reply, err := conn.RequestName(BusName, dbus.NameFlagDoNotQueue)
@@ -86,11 +111,82 @@ func NewServer(conn *dbus.Conn, st store.Store, logger *slog.Logger) (*Server, e
 		return nil, fmt.Errorf("export service introspectable: %w", err)
 	}
 
-	if err := s.loadExisting(context.Background()); err != nil {
-		return nil, err
+	if mgr.IsLocked() {
+		if err := s.syncLocked(); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.syncUnlocked(); err != nil {
+			return nil, err
+		}
 	}
-	s.logger.Info("sks listening on dbus", "name", BusName, "path", ServicePath)
+
+	mgr.SetOnStateChange(s.onVaultStateChange)
+	s.startNameOwnerWatcher()
+
+	s.logger.Info("sks listening on dbus", "name", BusName, "path", ServicePath, "locked", mgr.IsLocked())
 	return s, nil
+}
+
+func (s *Server) onVaultStateChange(locked bool) {
+	if locked {
+		if err := s.syncLocked(); err != nil {
+			s.logger.Warn("failed to sync locked dbus state", "error", err)
+		}
+		return
+	}
+	if err := s.syncUnlocked(); err != nil {
+		s.logger.Warn("failed to sync unlocked dbus state", "error", err)
+	}
+}
+
+func (s *Server) startNameOwnerWatcher() {
+	if err := s.conn.AddMatchSignal(
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
+	); err != nil {
+		s.logger.Warn("failed to watch NameOwnerChanged", "error", err)
+		return
+	}
+	s.conn.Signal(s.sigCh)
+	s.watchWG.Add(1)
+	go func() {
+		defer s.watchWG.Done()
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case sig, ok := <-s.sigCh:
+				if !ok {
+					return
+				}
+				if sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) != 3 {
+					continue
+				}
+				name, _ := sig.Body[0].(string)
+				oldOwner, _ := sig.Body[1].(string)
+				newOwner, _ := sig.Body[2].(string)
+				if newOwner == "" && oldOwner != "" {
+					s.closeSessionsForOwner(dbus.Sender(name), dbus.Sender(oldOwner))
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) closeSessionsForOwner(name, oldOwner dbus.Sender) {
+	s.mu.Lock()
+	var victimPaths []dbus.ObjectPath
+	for p, sess := range s.sessions {
+		if sess.owner != "" && (sess.owner == name || sess.owner == oldOwner) {
+			victimPaths = append(victimPaths, p)
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range victimPaths {
+		s.logger.Debug("closing orphaned session after client disconnect", "path", p, "owner", oldOwner)
+		s.closeSession(p)
+	}
 }
 
 func (s *Server) export(v any, path dbus.ObjectPath, iface string) error {
@@ -164,29 +260,147 @@ func (s *Server) introspectPromptsRoot() string {
 	return staticChildrenIntrospect(names...)()
 }
 
-func (s *Server) loadExisting(ctx context.Context) error {
-	colls, err := s.store.ListCollections(ctx)
-	if err != nil {
-		return fmt.Errorf("list collections: %w", err)
+func (s *Server) syncLocked() error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	s.mu.Lock()
+	var itemPaths []dbus.ObjectPath
+	for ip := range s.items {
+		itemPaths = append(itemPaths, ip)
+		delete(s.items, ip)
 	}
-	for _, c := range colls {
-		if err := s.exportCollection(c.ID); err != nil {
+	var extraColls []string
+	for id := range s.collections {
+		if id != sqlitevault.DefaultCollectionID {
+			extraColls = append(extraColls, id)
+			delete(s.collections, id)
+		}
+	}
+	var extraAliases []string
+	for name := range s.aliases {
+		if name != sqlitevault.DefaultAliasName && name != sqlitevault.LoginAliasName {
+			extraAliases = append(extraAliases, name)
+			delete(s.aliases, name)
+		}
+	}
+	_, hasDefault := s.collections[sqlitevault.DefaultCollectionID]
+	_, hasDefaultAlias := s.aliases[sqlitevault.DefaultAliasName]
+	_, hasLoginAlias := s.aliases[sqlitevault.LoginAliasName]
+	s.mu.Unlock()
+
+	for _, ip := range itemPaths {
+		_ = s.export(nil, ip, IfaceItem)
+		_ = s.export(nil, ip, IfaceProperties)
+		_ = s.export(nil, ip, IfaceIntrospect)
+	}
+	for _, id := range extraColls {
+		p := collectionPath(id)
+		_ = s.export(nil, p, IfaceCollection)
+		_ = s.export(nil, p, IfaceProperties)
+		_ = s.export(nil, p, IfaceIntrospect)
+	}
+	for _, name := range extraAliases {
+		ap := aliasPath(name)
+		_ = s.export(nil, ap, IfaceCollection)
+		_ = s.export(nil, ap, IfaceProperties)
+		_ = s.export(nil, ap, IfaceIntrospect)
+	}
+
+	if !hasDefault {
+		if err := s.exportCollection(sqlitevault.DefaultCollectionID); err != nil {
 			return err
 		}
-		items, err := s.store.ListItems(ctx, c.ID)
-		if err != nil {
-			return fmt.Errorf("list items for collection %s: %w", c.ID, err)
+	}
+	if !hasDefaultAlias {
+		if err := s.exportAlias(sqlitevault.DefaultAliasName, sqlitevault.DefaultCollectionID); err != nil {
+			return err
 		}
-		for i := range items {
-			items[i].Secret.Destroy()
-			if err := s.exportItem(c.ID, items[i].ID); err != nil {
+	}
+	if !hasLoginAlias {
+		if err := s.exportAlias(sqlitevault.LoginAliasName, sqlitevault.DefaultCollectionID); err != nil {
+			return err
+		}
+	}
+
+	s.refreshServiceCollectionsProp()
+	s.emitCollectionPropsChanged(sqlitevault.DefaultCollectionID, map[string]dbus.Variant{
+		"Locked": dbus.MakeVariant(true),
+		"Items":  dbus.MakeVariant(make([]dbus.ObjectPath, 0)),
+	})
+	_ = s.conn.Emit(ServicePath, IfaceService+".CollectionChanged", collectionPath(sqlitevault.DefaultCollectionID))
+	return nil
+}
+
+func (s *Server) syncUnlocked() error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
+	ctx := context.Background()
+	var (
+		colls     []store.Collection
+		collItems map[string][]int64
+		aliases   map[string]string
+	)
+	err := s.mgr.WithStore(func(st store.Store) error {
+		var lerr error
+		colls, lerr = st.ListCollections(ctx)
+		if lerr != nil {
+			return fmt.Errorf("list collections: %w", lerr)
+		}
+		collItems = make(map[string][]int64, len(colls))
+		for _, c := range colls {
+			items, ierr := st.ListItems(ctx, c.ID)
+			if ierr != nil {
+				return fmt.Errorf("list items for collection %s: %w", c.ID, ierr)
+			}
+			ids := make([]int64, 0, len(items))
+			for i := range items {
+				items[i].Secret.Destroy()
+				ids = append(ids, items[i].ID)
+			}
+			collItems[c.ID] = ids
+		}
+		aliases, lerr = st.ListAliases(ctx)
+		if lerr != nil {
+			return fmt.Errorf("list aliases: %w", lerr)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	for _, c := range colls {
+		s.mu.Lock()
+		_, exists := s.collections[c.ID]
+		s.mu.Unlock()
+		if !exists {
+			if err := s.exportCollection(c.ID); err != nil {
 				return err
 			}
 		}
-	}
-	aliases, err := s.store.ListAliases(ctx)
-	if err != nil {
-		return fmt.Errorf("list aliases: %w", err)
+		ids := collItems[c.ID]
+		itemPaths := make([]dbus.ObjectPath, 0, len(ids))
+		for _, id := range ids {
+			ip := itemPath(c.ID, id)
+			itemPaths = append(itemPaths, ip)
+			s.mu.Lock()
+			_, iexists := s.items[ip]
+			s.mu.Unlock()
+			if !iexists {
+				if err := s.exportItem(c.ID, id); err != nil {
+					return err
+				}
+			}
+		}
+		s.emitCollectionPropsChanged(c.ID, map[string]dbus.Variant{
+			"Locked":   dbus.MakeVariant(c.Locked),
+			"Label":    dbus.MakeVariant(c.Label),
+			"Items":    dbus.MakeVariant(itemPaths),
+			"Modified": dbus.MakeVariant(uint64(c.Modified)),
+		})
+		_ = s.conn.Emit(ServicePath, IfaceService+".CollectionChanged", collectionPath(c.ID))
 	}
 	for name, collID := range aliases {
 		if err := s.exportAlias(name, collID); err != nil {
@@ -197,16 +411,37 @@ func (s *Server) loadExisting(ctx context.Context) error {
 	return nil
 }
 
-// Close destroys active session keys and releases the D-Bus name.
+// Close destroys active session keys, stops watchers, and releases the D-Bus name.
 func (s *Server) Close() error {
+	s.mgr.SetOnStateChange(nil)
+	select {
+	case <-s.stopCh:
+	default:
+		close(s.stopCh)
+	}
+	s.conn.RemoveSignal(s.sigCh)
+	_ = s.conn.RemoveMatchSignal(
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
+	)
+	s.watchWG.Wait()
+
 	s.mu.Lock()
 	sessions := make([]*sessionObj, 0, len(s.sessions))
 	for p, sess := range s.sessions {
 		sessions = append(sessions, sess)
 		delete(s.sessions, p)
 	}
+	prompts := make([]*promptObj, 0, len(s.prompts))
+	for p, pr := range s.prompts {
+		prompts = append(prompts, pr)
+		delete(s.prompts, p)
+	}
 	s.mu.Unlock()
 
+	for _, pr := range prompts {
+		pr.Dismiss()
+	}
 	for _, sess := range sessions {
 		sess.destroy()
 		_ = s.export(nil, sess.path, IfaceSession)
@@ -243,15 +478,19 @@ func (s *Server) exportCollection(id string) error {
 		return fmt.Errorf("export collection props %s: %w", id, err)
 	}
 	if err := s.export(dynamicIntrospectable(func() string {
-		items, err := s.store.ListItems(context.Background(), id)
 		var children []string
-		if err == nil {
+		_ = s.mgr.WithStore(func(st store.Store) error {
+			items, err := st.ListItems(context.Background(), id)
+			if err != nil {
+				return err
+			}
 			children = make([]string, 0, len(items))
 			for i := range items {
 				items[i].Secret.Destroy()
 				children = append(children, strconv.FormatInt(items[i].ID, 10))
 			}
-		}
+			return nil
+		})
 		return marshalNode(collectionIntrospectNode(p, children))
 	}), p, IfaceIntrospect); err != nil {
 		return fmt.Errorf("export collection introspect %s: %w", id, err)
@@ -416,8 +655,81 @@ func (s *Server) removePrompt(p dbus.ObjectPath) {
 	s.mu.Unlock()
 }
 
+func (s *Server) unlockInteractive(ctx context.Context, windowID string) (bool, error) {
+	if !s.mgr.IsLocked() {
+		return true, nil
+	}
+	if s.prompter == nil {
+		return false, nil
+	}
+
+	s.mu.Lock()
+	if f := s.flight; f != nil {
+		s.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.unlocked, f.err
+		case <-ctx.Done():
+			return false, nil
+		}
+	}
+	f := &unlockFlight{done: make(chan struct{})}
+	s.flight = f
+	s.mu.Unlock()
+
+	var (
+		unlocked bool
+		finalErr error
+	)
+	req := prompt.Request{
+		Title:       "Unlock sks",
+		Description: "Enter passphrase to unlock keyring",
+		Prompt:      "Passphrase:",
+		WindowID:    windowID,
+	}
+	maxAttempts := s.promptCfg.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		pass, err := s.prompter.Prompt(ctx, req)
+		if err != nil {
+			if errors.Is(err, prompt.ErrCancelled) {
+				unlocked = false
+				finalErr = nil
+				break
+			}
+			finalErr = err
+			break
+		}
+		uerr := s.mgr.Unlock(pass, false)
+		pass.Destroy()
+		if uerr == nil {
+			unlocked = true
+			finalErr = nil
+			break
+		}
+		if errors.Is(uerr, store.ErrBadKey) {
+			req.Error = "Incorrect passphrase, try again."
+			continue
+		}
+		finalErr = uerr
+		break
+	}
+
+	s.mu.Lock()
+	f.unlocked = unlocked
+	f.err = finalErr
+	s.flight = nil
+	close(f.done)
+	s.mu.Unlock()
+
+	return unlocked, finalErr
+}
+
 // OpenSession implements org.freedesktop.Secret.Service.OpenSession.
-func (s *Server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
+// The trailing dbus.Sender parameter is injected by godbus and is not part of the D-Bus signature.
+func (s *Server) OpenSession(algorithm string, input dbus.Variant, sender dbus.Sender) (dbus.Variant, dbus.ObjectPath, *dbus.Error) {
 	var (
 		outVar dbus.Variant
 		sess   *sessionObj
@@ -435,6 +747,7 @@ func (s *Server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant
 			server:    s,
 			path:      sessPath,
 			algorithm: AlgorithmPlain,
+			owner:     sender,
 		}
 	case AlgorithmDH:
 		clientPub, ok := input.Value().([]byte)
@@ -451,6 +764,7 @@ func (s *Server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant
 			path:      sessPath,
 			algorithm: AlgorithmDH,
 			aesKey:    aesKey,
+			owner:     sender,
 		}
 	default:
 		return dbus.Variant{}, "", errNotSupported(fmt.Sprintf("unsupported session algorithm %q", algorithm))
@@ -472,7 +786,7 @@ func (s *Server) OpenSession(algorithm string, input dbus.Variant) (dbus.Variant
 	s.sessions[sessPath] = sess
 	s.mu.Unlock()
 
-	s.logger.Debug("opened session", "algorithm", algorithm, "path", sessPath)
+	s.logger.Debug("opened session", "algorithm", algorithm, "path", sessPath, "owner", sender)
 	return outVar, sessPath, nil
 }
 
@@ -484,20 +798,28 @@ func (s *Server) CreateCollection(properties map[string]dbus.Variant, alias stri
 	}
 
 	ctx := context.Background()
-	baseID := sanitizeDBusElement(label)
-	collID := baseID
-	for i := 2; ; i++ {
-		if _, err := s.store.GetCollection(ctx, collID); errors.Is(err, store.ErrNotFound) {
-			break
-		} else if err != nil {
-			return "", "", errFailed(err.Error())
+	var collID string
+	err = s.mgr.WithStore(func(st store.Store) error {
+		baseID := sanitizeDBusElement(label)
+		collID = baseID
+		for i := 2; ; i++ {
+			if _, gerr := st.GetCollection(ctx, collID); errors.Is(gerr, store.ErrNotFound) {
+				break
+			} else if gerr != nil {
+				return gerr
+			}
+			collID = fmt.Sprintf("%s_%d", baseID, i)
 		}
-		collID = fmt.Sprintf("%s_%d", baseID, i)
-	}
-
-	if _, err := s.store.CreateCollection(ctx, collID, label, alias); err != nil {
+		_, cerr := st.CreateCollection(ctx, collID, label, alias)
+		return cerr
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrLocked) {
+			return "", "", errIsLocked("vault is locked")
+		}
 		return "", "", errFailed(err.Error())
 	}
+
 	if err := s.exportCollection(collID); err != nil {
 		return "", "", errFailed(err.Error())
 	}
@@ -516,89 +838,174 @@ func (s *Server) CreateCollection(properties map[string]dbus.Variant, alias stri
 // SearchItems implements org.freedesktop.Secret.Service.SearchItems.
 func (s *Server) SearchItems(attributes map[string]string) ([]dbus.ObjectPath, []dbus.ObjectPath, *dbus.Error) {
 	ctx := context.Background()
-	items, err := s.store.SearchItems(ctx, "", attributes)
-	if err != nil {
-		return nil, nil, errFailed(err.Error())
-	}
-	defer func() {
-		for i := range items {
-			items[i].Secret.Destroy()
+	if s.mgr.IsLocked() && s.promptCfg.PromptOnSearch && s.prompter != nil {
+		if _, err := s.unlockInteractive(ctx, ""); err != nil {
+			s.logger.Warn("search unlock prompt failed", "error", err)
 		}
-	}()
+	}
 
 	unlocked := make([]dbus.ObjectPath, 0)
 	locked := make([]dbus.ObjectPath, 0)
-	collLocked := make(map[string]bool)
-	for i := range items {
-		cLocked, ok := collLocked[items[i].CollectionID]
-		if !ok {
-			if c, err := s.store.GetCollection(ctx, items[i].CollectionID); err == nil {
-				cLocked = c.Locked
+	err := s.mgr.WithStore(func(st store.Store) error {
+		items, err := st.SearchItems(ctx, "", attributes)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			for i := range items {
+				items[i].Secret.Destroy()
 			}
-			collLocked[items[i].CollectionID] = cLocked
+		}()
+
+		collLocked := make(map[string]bool)
+		for i := range items {
+			cLocked, ok := collLocked[items[i].CollectionID]
+			if !ok {
+				if c, err := st.GetCollection(ctx, items[i].CollectionID); err == nil {
+					cLocked = c.Locked
+				}
+				collLocked[items[i].CollectionID] = cLocked
+			}
+			p := itemPath(items[i].CollectionID, items[i].ID)
+			if items[i].Locked || cLocked {
+				locked = append(locked, p)
+			} else {
+				unlocked = append(unlocked, p)
+			}
 		}
-		p := itemPath(items[i].CollectionID, items[i].ID)
-		if items[i].Locked || cLocked {
-			locked = append(locked, p)
-		} else {
-			unlocked = append(unlocked, p)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrLocked) {
+			return unlocked, locked, nil
 		}
+		return nil, nil, errFailed(err.Error())
 	}
 	return unlocked, locked, nil
 }
 
-func (s *Server) setLockState(objects []dbus.ObjectPath, locked bool) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
+func (s *Server) resolveAndUnlockObjects(objects []dbus.ObjectPath) []dbus.ObjectPath {
 	ctx := context.Background()
 	changed := make([]dbus.ObjectPath, 0, len(objects))
-	for _, obj := range objects {
-		if alias, ok := parseAliasName(obj); ok {
-			collID, err := s.store.GetAlias(ctx, alias)
-			if err != nil {
+	_ = s.mgr.WithStore(func(st store.Store) error {
+		for _, obj := range objects {
+			if alias, ok := parseAliasName(obj); ok {
+				collID, err := st.GetAlias(ctx, alias)
+				if err != nil {
+					continue
+				}
+				_ = st.SetCollectionLocked(ctx, collID, false)
+				cp := collectionPath(collID)
+				s.emitCollectionPropsChanged(collID, map[string]dbus.Variant{
+					"Locked": dbus.MakeVariant(false),
+				})
+				_ = s.conn.Emit(ServicePath, IfaceService+".CollectionChanged", cp)
+				changed = append(changed, cp)
 				continue
 			}
-			if err := s.store.SetCollectionLocked(ctx, collID, locked); err != nil {
+			if collID, ok := parseCollectionID(obj); ok {
+				if err := st.SetCollectionLocked(ctx, collID, false); err != nil {
+					continue
+				}
+				s.emitCollectionPropsChanged(collID, map[string]dbus.Variant{
+					"Locked": dbus.MakeVariant(false),
+				})
+				_ = s.conn.Emit(ServicePath, IfaceService+".CollectionChanged", obj)
+				changed = append(changed, obj)
 				continue
 			}
-			s.emitCollectionPropsChanged(collID, map[string]dbus.Variant{
-				"Locked": dbus.MakeVariant(locked),
-			})
-			_ = s.conn.Emit(ServicePath, IfaceService+".CollectionChanged", collectionPath(collID))
-			changed = append(changed, collectionPath(collID))
-			continue
+			if collID, itemID, ok := parseItemPath(obj); ok {
+				if err := st.SetItemLocked(ctx, collID, itemID, false); err != nil {
+					continue
+				}
+				_ = s.conn.Emit(obj, IfaceProperties+".PropertiesChanged", IfaceItem, map[string]dbus.Variant{
+					"Locked": dbus.MakeVariant(false),
+				}, []string{})
+				_ = s.conn.Emit(collectionPath(collID), IfaceCollection+".ItemChanged", obj)
+				changed = append(changed, obj)
+			}
 		}
-		if collID, ok := parseCollectionID(obj); ok {
-			if err := s.store.SetCollectionLocked(ctx, collID, locked); err != nil {
-				continue
-			}
-			s.emitCollectionPropsChanged(collID, map[string]dbus.Variant{
-				"Locked": dbus.MakeVariant(locked),
-			})
-			_ = s.conn.Emit(ServicePath, IfaceService+".CollectionChanged", obj)
-			changed = append(changed, obj)
-			continue
-		}
-		if collID, itemID, ok := parseItemPath(obj); ok {
-			if err := s.store.SetItemLocked(ctx, collID, itemID, locked); err != nil {
-				continue
-			}
-			_ = s.conn.Emit(obj, IfaceProperties+".PropertiesChanged", IfaceItem, map[string]dbus.Variant{
-				"Locked": dbus.MakeVariant(locked),
-			}, []string{})
-			_ = s.conn.Emit(collectionPath(collID), IfaceCollection+".ItemChanged", obj)
-			changed = append(changed, obj)
-		}
-	}
-	return changed, NoPrompt, nil
+		return nil
+	})
+	return changed
 }
 
 // Unlock implements org.freedesktop.Secret.Service.Unlock.
 func (s *Server) Unlock(objects []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
-	return s.setLockState(objects, false)
+	if s.mgr.IsLocked() {
+		if s.prompter == nil {
+			return make([]dbus.ObjectPath, 0), NoPrompt, nil
+		}
+		cp := make([]dbus.ObjectPath, len(objects))
+		copy(cp, objects)
+
+		s.mu.Lock()
+		s.nextPromptID++
+		promptPath := dbus.ObjectPath(fmt.Sprintf("%sp%d", PromptPrefix, s.nextPromptID))
+		pr := &promptObj{
+			server:  s,
+			path:    promptPath,
+			objects: cp,
+		}
+		s.prompts[promptPath] = pr
+		s.mu.Unlock()
+
+		if err := s.export(pr, promptPath, IfacePrompt); err != nil {
+			s.removePrompt(promptPath)
+			return nil, "", errFailed(err.Error())
+		}
+		if err := s.export(dynamicIntrospectable(func() string {
+			return marshalNode(promptIntrospectNode(promptPath))
+		}), promptPath, IfaceIntrospect); err != nil {
+			_ = s.export(nil, promptPath, IfacePrompt)
+			s.removePrompt(promptPath)
+			return nil, "", errFailed(err.Error())
+		}
+		return make([]dbus.ObjectPath, 0), promptPath, nil
+	}
+
+	return s.resolveAndUnlockObjects(objects), NoPrompt, nil
 }
 
 // Lock implements org.freedesktop.Secret.Service.Lock.
+// Locking any collection or alias performs a real vault lock (zeroing the key and closing the DB).
 func (s *Server) Lock(objects []dbus.ObjectPath) ([]dbus.ObjectPath, dbus.ObjectPath, *dbus.Error) {
-	return s.setLockState(objects, true)
+	lockVault := false
+	for _, obj := range objects {
+		if _, ok := parseAliasName(obj); ok {
+			lockVault = true
+			break
+		}
+		if _, ok := parseCollectionID(obj); ok {
+			lockVault = true
+			break
+		}
+	}
+	if lockVault {
+		if err := s.mgr.Lock(); err != nil {
+			return nil, "", errFailed(err.Error())
+		}
+		return []dbus.ObjectPath{collectionPath(sqlitevault.DefaultCollectionID)}, NoPrompt, nil
+	}
+
+	ctx := context.Background()
+	changed := make([]dbus.ObjectPath, 0, len(objects))
+	_ = s.mgr.WithStore(func(st store.Store) error {
+		for _, obj := range objects {
+			if collID, itemID, ok := parseItemPath(obj); ok {
+				if err := st.SetItemLocked(ctx, collID, itemID, true); err != nil {
+					continue
+				}
+				_ = s.conn.Emit(obj, IfaceProperties+".PropertiesChanged", IfaceItem, map[string]dbus.Variant{
+					"Locked": dbus.MakeVariant(true),
+				}, []string{})
+				_ = s.conn.Emit(collectionPath(collID), IfaceCollection+".ItemChanged", obj)
+				changed = append(changed, obj)
+			}
+		}
+		return nil
+	})
+	return changed, NoPrompt, nil
 }
 
 // GetSecrets implements org.freedesktop.Secret.Service.GetSecrets.
@@ -610,36 +1017,56 @@ func (s *Server) GetSecrets(items []dbus.ObjectPath, session dbus.ObjectPath) (m
 
 	ctx := context.Background()
 	out := make(map[dbus.ObjectPath]DBusSecret, len(items))
-	for _, p := range items {
-		collID, itemID, ok := parseItemPath(p)
-		if !ok {
-			continue
-		}
-		coll, err := s.store.GetCollection(ctx, collID)
-		if err != nil || coll.Locked {
-			continue
-		}
-		it, err := s.store.GetItem(ctx, collID, itemID)
-		if err != nil {
-			continue
-		}
-		if it.Locked {
+	err := s.mgr.WithStore(func(st store.Store) error {
+		for _, p := range items {
+			collID, itemID, ok := parseItemPath(p)
+			if !ok {
+				continue
+			}
+			coll, err := st.GetCollection(ctx, collID)
+			if err != nil || coll.Locked {
+				continue
+			}
+			it, err := st.GetItem(ctx, collID, itemID)
+			if err != nil {
+				continue
+			}
+			if it.Locked {
+				it.Secret.Destroy()
+				continue
+			}
+			ds, err := sess.encrypt(it.Secret, it.ContentType)
 			it.Secret.Destroy()
-			continue
+			if err != nil {
+				return err
+			}
+			out[p] = ds
 		}
-		ds, err := sess.encrypt(it.Secret, it.ContentType)
-		it.Secret.Destroy()
-		if err != nil {
-			return nil, errFailed(err.Error())
-		}
-		out[p] = ds
+		return nil
+	})
+	if err != nil && !errors.Is(err, store.ErrLocked) {
+		return nil, errFailed(err.Error())
 	}
 	return out, nil
 }
 
 // ReadAlias implements org.freedesktop.Secret.Service.ReadAlias.
 func (s *Server) ReadAlias(name string) (dbus.ObjectPath, *dbus.Error) {
-	collID, err := s.store.GetAlias(context.Background(), name)
+	var collID string
+	err := s.mgr.WithStore(func(st store.Store) error {
+		id, err := st.GetAlias(context.Background(), name)
+		if err != nil {
+			return err
+		}
+		collID = id
+		return nil
+	})
+	if errors.Is(err, store.ErrLocked) {
+		if name == sqlitevault.DefaultAliasName || name == sqlitevault.LoginAliasName {
+			return collectionPath(sqlitevault.DefaultCollectionID), nil
+		}
+		return NoPrompt, nil
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return NoPrompt, nil
 	}
@@ -653,7 +1080,13 @@ func (s *Server) ReadAlias(name string) (dbus.ObjectPath, *dbus.Error) {
 func (s *Server) SetAlias(name string, collection dbus.ObjectPath) *dbus.Error {
 	ctx := context.Background()
 	if collection == NoPrompt || collection == "" {
-		if err := s.store.SetAlias(ctx, name, ""); err != nil {
+		err := s.mgr.WithStore(func(st store.Store) error {
+			return st.SetAlias(ctx, name, "")
+		})
+		if err != nil {
+			if errors.Is(err, store.ErrLocked) {
+				return errIsLocked("vault is locked")
+			}
 			return errFailed(err.Error())
 		}
 		s.unexportAlias(name)
@@ -663,11 +1096,18 @@ func (s *Server) SetAlias(name string, collection dbus.ObjectPath) *dbus.Error {
 	if !ok {
 		return errInvalidArgs(fmt.Sprintf("invalid collection path %q", collection))
 	}
-	if err := s.store.SetAlias(ctx, name, collID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+	err := s.mgr.WithStore(func(st store.Store) error {
+		return st.SetAlias(ctx, name, collID)
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrLocked):
+			return errIsLocked("vault is locked")
+		case errors.Is(err, store.ErrNotFound):
 			return errNoSuchObject(fmt.Sprintf("collection %s does not exist", collection))
+		default:
+			return errFailed(err.Error())
 		}
-		return errFailed(err.Error())
 	}
 	if err := s.exportAlias(name, collID); err != nil {
 		return errFailed(err.Error())
