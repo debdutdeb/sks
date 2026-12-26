@@ -1,0 +1,6 @@
+/bin
+/sks
+*.log
+*.db
+dbus_session.*
+coverage.out

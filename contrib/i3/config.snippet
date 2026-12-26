@@ -1,0 +1,16 @@
+# sks integration snippet for ~/.config/i3/config
+
+# Propagate X11 environment so D-Bus/systemd-activated sks can open rofi/pinentry prompts.
+exec --no-startup-id dbus-update-activation-environment --systemd DISPLAY XAUTHORITY
+
+# Lock sks automatically when locking the screen or suspending via xss-lock.
+exec --no-startup-id xss-lock --transfer-sleep-lock -- sh -c 'sks lock; exec i3lock -n'
+
+# Manual lock shortcut (optional).
+bindsym $mod+Shift+x exec --no-startup-id sh -c 'sks lock; i3lock'
+
+# Note: If gnome-keyring is installed, disable its Secret Service component so it
+# does not race with sks for org.freedesktop.secrets:
+#   systemctl --user mask gnome-keyring-daemon.service gnome-keyring-daemon.socket
+#   cp /etc/xdg/autostart/gnome-keyring-secrets.desktop ~/.config/autostart/
+#   echo "Hidden=true" >> ~/.config/autostart/gnome-keyring-secrets.desktop
